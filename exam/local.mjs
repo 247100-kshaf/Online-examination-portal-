@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { api, password } from "./api.mjs";
-import { gradeBatch } from "./parallel/batch.mjs";
+import { available, runEngine } from "../parallel/bridge.mjs";
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 export function database(file) {
   const sqlite = new DatabaseSync(file);
@@ -46,13 +46,18 @@ export function database(file) {
   return { db, sqlite };
 }
 export function server(env) {
-  env = { GRADE_BATCH: gradeBatch, ...env };
   const html =
     '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ExamDesk | University examination portal</title><link rel="stylesheet" href="/style.css"><main id="root"></main><script src="/portal.js"></script></html>';
   const assets = {
     "/": ["text/html", html],
     "/style.css": ["text/css", read("../app/globals.css")],
     "/portal.js": ["text/javascript", read("../public/portal.js")],
+  };
+  const secHeaders = {
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
   };
   return createServer(async (req, res) => {
     try {
@@ -78,7 +83,7 @@ export function server(env) {
           }),
           env,
         );
-        res.writeHead(r.status, Object.fromEntries(r.headers));
+        res.writeHead(r.status, { ...secHeaders, ...Object.fromEntries(r.headers) });
         res.end(await r.text());
         return;
       }
@@ -87,7 +92,7 @@ export function server(env) {
         res.writeHead(404).end();
         return;
       }
-      res.writeHead(200, { "Content-Type": asset[0] + "; charset=utf-8" });
+      res.writeHead(200, { ...secHeaders, "Content-Type": asset[0] + "; charset=utf-8" });
       res.end(asset[1]);
     } catch {
       res.writeHead(500).end("Request failed.");
@@ -103,7 +108,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         "Set ADMIN_EMAIL and ADMIN_PASSWORD (minimum 12 characters).",
       );
     sqlite
-      .prepare("INSERT INTO people VALUES(?,?,?,?,?,?,?)")
+      .prepare("INSERT INTO people(id,campus,name,email,role,hash,university_id) VALUES(?,?,?,?,?,?,?)")
       .run(
         crypto.randomUUID(),
         "main",
@@ -115,8 +120,31 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       );
     sqlite.close();
   } else {
+    // Seed default test accounts on main campus if empty (admin, teacher1, student1, student2)
+    const count = sqlite.prepare("SELECT count(*) n FROM people WHERE campus='main'").get().n;
+    if (count === 0) {
+      const accounts = [
+        ["admin-main", "Campus Admin", "admin@university.edu", "admin", "Admin@123"],
+        ["teacher1-main", "Dr. Zakia Qayyum", "teacher1@university.edu", "teacher", "Teacher@123"],
+        ["student1-main", "Student One", "student1@university.edu", "student", "Student@123"],
+        ["student2-main", "Student Two", "student2@university.edu", "student", "Student@123"],
+      ];
+      for (const [uid, name, email, role, pw] of accounts) {
+        sqlite
+          .prepare("INSERT INTO people(id,campus,name,email,role,hash,university_id) VALUES(?,?,?,?,?,?,?)")
+          .run(uid, "main", name, email, role, await password(pw), null);
+      }
+      const secId = "sec-main-cs301";
+      sqlite.prepare("INSERT INTO sections VALUES(?,?,?,?)").run(secId, "main", "CS-301 · Parallel & Distributed Computing", "teacher1-main");
+      sqlite.prepare("INSERT INTO roster VALUES(?,?)").run(secId, "student1-main");
+      sqlite.prepare("INSERT INTO roster VALUES(?,?)").run(secId, "student2-main");
+    }
     const port = Number(process.env.PORT || 3000);
-    server({ ...process.env, DB: db }).listen(port, "127.0.0.1", () =>
+    server({
+      ...process.env,
+      DB: db,
+      PARALLEL: { available, run: runEngine },
+    }).listen(port, "127.0.0.1", () =>
       console.log("ExamDesk is running at http://localhost:" + port),
     );
   }

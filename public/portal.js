@@ -69,8 +69,10 @@
     "<button>" +
     action +
     "</button></form>";
+
   let cfg,
     H,
+    csrfToken = "",
     tab = "Overview",
     active = null,
     timer,
@@ -81,26 +83,42 @@
     delay,
     version = 0,
     saved = 0,
-    finishing = false;
+    finishing = false,
+    lastViolationAt = 0;
+
   const now = () => Date.now() + offset;
+
   async function api(path, body) {
+    const headers = {};
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
+    }
     const r = await fetch(
       "/api/" + path,
       body === undefined
         ? { cache: "no-store" }
         : {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify(body),
           },
     );
     const data = await r.json();
-    if (!r.ok)
+    if (!r.ok) {
+      if (r.status === 401 && H) {
+        H = null;
+        active = null;
+        clearInterval(timer);
+        login();
+      }
       throw Object.assign(Error(data.error || "Request failed."), {
         status: r.status,
       });
+    }
     return data;
   }
+
   function status(e) {
     const d = document.querySelector("dialog[open]") || root;
     let p = d.querySelector("[role=alert]");
@@ -113,6 +131,7 @@
     p.textContent = e.message || String(e);
     p.scrollIntoView({ block: "nearest" });
   }
+
   function modal(title, body) {
     document.querySelector("dialog")?.remove();
     const d = document.createElement("dialog");
@@ -128,6 +147,41 @@
     d.showModal();
     return d;
   }
+
+  async function reportViolation(type, detail) {
+    if (!active || finishing) return;
+    const t = Date.now();
+    if (t - lastViolationAt < 2500) return;
+    lastViolationAt = t;
+    try {
+      const res = await api("log-violation", {
+        exam: active.id,
+        type,
+        detail,
+      });
+      active.violations = res.violations;
+      modal(
+        "Proctoring Warning",
+        "<p>Tab switching or leaving the exam window is prohibited and has been recorded (" +
+          esc(res.violations) +
+          " warning(s)). Repeated violations will be reported to the exam administrator.</p>" +
+          btn("Return to exam", "close"),
+      );
+    } catch {}
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && active && !finishing) {
+      reportViolation("tab_switch", "Student switched browser tab or minimized window");
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    if (active && !finishing) {
+      reportViolation("window_blur", "Exam window lost focus");
+    }
+  });
+
   function login() {
     root.innerHTML =
       '<div class="auth"><section class="cover">' +
@@ -159,14 +213,17 @@
         : "") +
       "</div></section></div>";
   }
+
   async function home() {
     clearInterval(timer);
     active = null;
     finishing = false;
     H = await api("home");
+    csrfToken = H.csrf || "";
     offset = H.now - Date.now();
     dashboard();
   }
+
   const state = (e) =>
     e.submitted
       ? "Submitted"
@@ -177,6 +234,7 @@
         : now() < e.start
           ? "Upcoming"
           : "Open";
+
   function dashboard() {
     const student = H.role === "student",
       teacher = H.role === "teacher",
@@ -330,10 +388,46 @@
                 esc(p.email) +
                 " · " +
                 esc(p.role) +
+                (p.locked_until && p.locked_until > now()
+                  ? " · Locked"
+                  : "") +
                 "</span></div>",
             )
             .join(""),
-        );
+        ) +
+        '<section class="panel"><div class="between"><h2>Security & Integrity Controls</h2>' +
+        btn("Verify Hash-Chain & Grade Seals", "verify-integrity", "secondary") +
+        '</div><div id="integrity-out"></div><h3>Recent Proctoring Violations</h3>' +
+        ((H.violations || [])
+          .map(
+            (v) =>
+              '<div class="item"><strong>' +
+              esc(v.student_name || v.student) +
+              " · " +
+              esc(v.type) +
+              "</strong><span>" +
+              esc(v.exam_title || v.exam) +
+              " · " +
+              fmt(v.at) +
+              "</span></div>",
+          )
+          .join("") || '<p class="muted">No tab-switch violations logged.</p>') +
+        "<h3>Tamper-Evident Audit Log</h3>" +
+        ((H.audit || [])
+          .map(
+            (a) =>
+              '<div class="item"><strong>' +
+              esc(a.event) +
+              "</strong><span>" +
+              esc(a.actor) +
+              " · " +
+              esc(a.subject) +
+              " · #" +
+              esc((a.hash || "").slice(0, 12)) +
+              "</span></div>",
+          )
+          .join("") || '<p class="muted">No audit entries.</p>') +
+        "</section>";
     } else if (tab === "Schedule") {
       content =
         '<form id="schedule" class="panel"><h2>Schedule examination</h2>' +
@@ -387,6 +481,7 @@
       '<p class="err" role="alert"></p></div>';
     if (tab === "Schedule") drawQuestions();
   }
+
   function drawQuestions() {
     document.querySelector("#questions").innerHTML = draftQuestions
       .map(
@@ -403,6 +498,7 @@
       )
       .join("");
   }
+
   function question() {
     modal(
       "Add question",
@@ -420,6 +516,7 @@
     );
     choiceFields();
   }
+
   function choiceFields() {
     const type = document.querySelector("#question [name=type]").value;
     document.querySelector("#choicefields").innerHTML =
@@ -439,6 +536,7 @@
               'value="1" min="1" max="8"',
             );
   }
+
   async function start(id) {
     const data = await api("open", { exam: id });
     document.querySelector("dialog")?.close();
@@ -451,6 +549,7 @@
     timer = setInterval(tick, 500);
     tick();
   }
+
   function drawExam() {
     const a = active,
       q = a.questions[a.index];
@@ -497,12 +596,14 @@
     saveLabel();
     tick();
   }
+
   function saveLabel(text) {
     const el = document.querySelector("#save");
     if (el)
       el.textContent =
         text || (saved === version ? "All changes saved" : "Saving answers…");
   }
+
   function tick() {
     if (!active) return;
     const s = Math.max(0, Math.ceil((active.end - now()) / 1000)),
@@ -529,6 +630,7 @@
         .catch(status);
     }
   }
+
   function queueSave() {
     const a = active;
     pending = pending
@@ -551,16 +653,29 @@
     });
     return pending;
   }
+
+  const engineNames = {
+    openmp: "OpenMP (threads)",
+    mpi: "MPI (processes)",
+    cuda: "CUDA (GPU)",
+    mpj: "MPJ Express (Java)",
+    js: "JavaScript reference",
+  };
+
   async function review(id) {
     const r = await api("submissions?exam=" + encodeURIComponent(id)),
-      e = H.exams.find((x) => x.id === id);
+      e = H.exams.find((x) => x.id === id),
+      engines = (await api("parallel-status").catch(() => ({}))).engines || {},
+      firstEngine = Object.keys(engines).find((k) => engines[k]) || "js";
     const d = modal(
       e.title,
       "<p>" +
         r.rows.length +
         " submitted · " +
         e.total +
-        " total marks</p>" +
+        " total marks · " +
+        (r.violations?.length || 0) +
+        " proctoring alert(s)</p>" +
         r.rows
           .map(
             (row) =>
@@ -574,6 +689,8 @@
               row.objective +
               " · Recorded total: " +
               (row.marks ?? "Pending") +
+              " · Tab-switch warnings: " +
+              (row.violations || 0) +
               "</p>" +
               r.questions
                 .map((q, i) =>
@@ -598,6 +715,29 @@
               "</form>",
           )
           .join("") +
+        '<div class="box"><strong>AES-256-GCM Encryption at Rest</strong><p class="muted">Inspect raw database ciphertext and verify authenticated decryption.</p>' +
+        btn("Inspect & Verify Decryption", "cipher-inspect", "secondary", id) +
+        '<div id="cipher-out"></div></div>' +
+        '<div class="box"><strong>Parallel analytics</strong><p class="muted">Grade and summarise all submissions with OpenMP, MPI, CUDA or MPJ Express.</p>' +
+        select(
+          "Engine",
+          "engine",
+          Object.entries(engineNames)
+            .map(
+              ([k, t]) =>
+                '<option value="' +
+                k +
+                '"' +
+                (k === firstEngine ? " selected" : "") +
+                (k !== "js" && !engines[k] ? " disabled" : "") +
+                ">" +
+                esc(t + (k !== "js" && !engines[k] ? " – not built" : "")) +
+                "</option>",
+            )
+            .join(""),
+        ) +
+        btn("Run analytics", "analytics", "secondary", id) +
+        '<div id="parallel-out"></div></div>' +
         '<div class="tools">' +
         (r.published
           ? '<span class="pill">Published</span>'
@@ -608,6 +748,7 @@
     d.dataset.exam = id;
     d._rows = r.rows;
   }
+
   document.addEventListener("change", async (e) => {
     try {
       if (e.target.id === "switchRole") {
@@ -620,6 +761,7 @@
       status(ex);
     }
   });
+
   document.addEventListener("input", (e) => {
     if (active && (e.target.name === "answer" || e.target.id === "answer")) {
       active.answers[active.index] = e.target.value;
@@ -629,9 +771,11 @@
       delay = setTimeout(queueSave, 220);
     }
   });
+
   window.addEventListener("online", () => {
     if (active) queueSave();
   });
+
   document.addEventListener("click", async (e) => {
     const el = e.target.closest("[data-act]");
     if (!el) return;
@@ -656,6 +800,7 @@
         await api("logout", {});
         draftQuestions = [];
         bank = [];
+        csrfToken = "";
         H = null;
         login();
       }
@@ -668,6 +813,31 @@
       if (act === "removeQ") {
         draftQuestions.splice(+id, 1);
         drawQuestions();
+      }
+      if (act === "verify-integrity") {
+        const out = document.querySelector("#integrity-out");
+        out.innerHTML = '<p class="muted">Verifying SHA-256 hash-chain and grade seals…</p>';
+        const res = await api("verify-integrity");
+        out.innerHTML =
+          "<p><strong>Audit Hash-Chain:</strong> " +
+          (res.chainValid
+            ? "VALID (" + res.totalLogs + " records verified)"
+            : "TAMPER DETECTED at log #" + res.brokenAt) +
+          "<br><strong>Grade Seals:</strong> " +
+          (res.sealsValid
+            ? "VALID (" + res.checkedGrades + " sealed grades verified)"
+            : "TAMPER DETECTED on " + esc(res.tamperedAttempt)) +
+          "</p>";
+      }
+      if (act === "cipher-inspect") {
+        const out = document.querySelector("#cipher-out");
+        const res = await api("cipher-inspect?exam=" + encodeURIComponent(id));
+        out.innerHTML =
+          '<p class="detail"><strong>DB Ciphertext:</strong> ' +
+          esc(res.ciphertextPreview) +
+          "<br><strong>Decrypted Status:</strong> Verified (" +
+          res.decryptedCount +
+          " questions decrypted)</p>";
       }
       if (act === "bank") {
         bank = (
@@ -703,7 +873,7 @@
             fmt(x.end) +
             "</p><p>You have " +
             Math.max(0, Math.ceil((x.end - now()) / 60000)) +
-            " minutes remaining. Your answers save as you work.</p>" +
+            " minutes remaining. Your answers save as you work. Do not switch tabs during the exam.</p>" +
             btn(
               x.attempted ? "Resume examination" : "Start examination",
               "start",
@@ -752,6 +922,64 @@
         );
       }
       if (act === "review") await review(id);
+      if (act === "analytics") {
+        const d = document.querySelector("dialog"),
+          out = d.querySelector("#parallel-out");
+        el.disabled = true;
+        out.innerHTML = '<p class="muted">Running…</p>';
+        const r = await api(
+          "analytics?exam=" +
+            encodeURIComponent(id) +
+            "&engine=" +
+            encodeURIComponent(d.querySelector("select[name=engine]").value),
+        );
+        const total = r.objectiveTotal;
+        out.innerHTML =
+          "<p><strong>" +
+          esc(engineNames[r.engine] || r.engine) +
+          "</strong> · " +
+          r.workers +
+          " worker" +
+          (r.workers === 1 ? "" : "s") +
+          " · " +
+          r.elapsedMs +
+          " ms</p>" +
+          '<p class="detail">' +
+          esc(r.detail) +
+          "</p>" +
+          '<div class="stats">' +
+          [
+            [r.mean, "Mean of " + total],
+            [r.stddev, "Std deviation"],
+            [r.min + "–" + r.max, "Lowest to highest"],
+          ]
+            .map(
+              ([n, t]) =>
+                '<div class="stat"><b>' + n + "</b><span>" + t + "</span></div>",
+            )
+            .join("") +
+          "</div><p>" +
+          r.histogram
+            .map(
+              (n, b) =>
+                b * 10 +
+                "–" +
+                (b + 1) * 10 +
+                "% " +
+                "█".repeat(Math.min(n, 40)) +
+                " " +
+                n,
+            )
+            .join("<br>") +
+          "</p>" +
+          (r.verified === null
+            ? ""
+            : '<p class="detail">Checked against the reference: ' +
+              (r.verified ? "results match." : "results differ.") +
+              "</p>") +
+          (r.note ? '<p class="detail">' + esc(r.note) + "</p>" : "");
+        el.disabled = false;
+      }
       if (act === "publish") {
         await api("publish", { exam: id });
         await review(id);
@@ -761,19 +989,20 @@
         const cell = (v) =>
           '"' +
           String(v ?? "")
-            .replace(/^[=+@\-\t\r]/, "'$&")
+            .replace(/^[=+@\-\r\n]/, "'$&")
+
             .replaceAll('"', '""') +
           '"';
         const blob = new Blob(
           [
             [
-              "Student,Email,Marks",
+              "Student,Email,Marks,Violations",
               ...rows.map((x) =>
-                [x.name, x.email, x.marks].map(cell).join(","),
+                [x.name, x.email, x.marks, x.violations || 0].map(cell).join(","),
               ),
-            ].join("\r\n"),
+            ].join("\n"),
           ],
-          { type: "text/csv" },
+
         );
         const a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
@@ -786,6 +1015,7 @@
       status(ex);
     }
   });
+
   document.addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = e.target,
@@ -812,6 +1042,7 @@
               ? ["True", "False"]
               : (data.choices || "")
                   .split("\n")
+
                   .map((s) => s.trim())
                   .filter(Boolean),
           key =
@@ -858,6 +1089,7 @@
       if (button) button.disabled = false;
     }
   });
+
   (async () => {
     cfg = await api("config");
     try {
